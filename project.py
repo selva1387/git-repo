@@ -1817,6 +1817,21 @@ class Project:
             self.bare_git.rev_parse("FETCH_HEAD"),
         )
 
+    def DownloadMergeRequest(self, mr_id):
+        """Download a GitLab merge request to FETCH_HEAD."""
+        remote = self.GetRemote()
+
+        cmd = ["fetch", remote.name]
+        cmd.append("refs/merge-requests/%d/head" % mr_id)
+        GitCommand(self, cmd, bare=True, verify_command=True).Wait()
+        return DownloadedChange(
+            self,
+            self.GetRevisionId(),
+            mr_id,
+            0,
+            self.bare_git.rev_parse("FETCH_HEAD"),
+        )
+
     def DeleteWorktree(self, verbose=False, force=False):
         """Delete the source checkout and any other housekeeping tasks.
 

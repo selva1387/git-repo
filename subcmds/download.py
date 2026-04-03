@@ -23,6 +23,7 @@ from repo_logging import RepoLogger
 
 
 CHANGE_RE = re.compile(r"^([1-9][0-9]*)(?:[/\.-]([1-9][0-9]*))?$")
+GITLAB_MR_RE = re.compile(r"^!?([1-9][0-9]*)$")
 logger = RepoLogger(__file__)
 
 
@@ -40,6 +41,11 @@ class Download(Command):
 The '%prog' command downloads a change from the review system and
 makes it available in your project's local working directory.
 If no project is specified try to use current directory as a project.
+
+For Gerrit, changes are fetched from refs/changes/.
+For GitLab, merge requests are fetched from refs/merge-requests/<MR_ID>/head.
+Use --gitlab to force GitLab mode, or it will be auto-detected from the
+remote URL.
 """
 
     def _Options(self, p):
@@ -70,6 +76,21 @@ If no project is specified try to use current directory as a project.
             action="store_true",
             help="force fast-forward merge",
         )
+        p.add_option(
+            "--gitlab",
+            action="store_true",
+            default=False,
+            help="use GitLab merge request refs "
+            "(refs/merge-requests/<MR_ID>/head)",
+        )
+
+    @staticmethod
+    def _IsGitLabRemote(project):
+        """Auto-detect whether the project remote is a GitLab instance."""
+        remote = project.GetRemote()
+        url = remote.url or ""
+        review = remote.review or ""
+        return "gitlab" in url.lower() or "gitlab" in review.lower()
 
     def _ParseChangeIds(self, opt, args):
         if not args:
@@ -79,8 +100,20 @@ If no project is specified try to use current directory as a project.
         project = None
 
         for a in args:
+            # Try GitLab MR format first (e.g. "!123" or bare number in
+            # --gitlab mode).
+            gitlab_mode = getattr(opt, "gitlab", False)
+            gl_m = GITLAB_MR_RE.match(a) if gitlab_mode else None
             m = CHANGE_RE.match(a)
-            if m:
+
+            if gl_m or (m and gitlab_mode):
+                mr_match = gl_m or m
+                if not project:
+                    project = self.GetProjects(".")[0]
+                    print("Defaulting to cwd project", project.name)
+                mr_id = int(mr_match.group(1))
+                to_get.append((project, mr_id, 0))  # ps_id=0 for GitLab
+            elif m:
                 if not project:
                     project = self.GetProjects(".")[0]
                     print("Defaulting to cwd project", project.name)
@@ -98,7 +131,14 @@ If no project is specified try to use current directory as a project.
                             match = rcomp.search(line)
                             if match:
                                 ps_id = max(int(match.group(1)), ps_id)
-                to_get.append((project, chg_id, ps_id))
+
+                # Auto-detect GitLab if not explicitly set.
+                if not gitlab_mode and self._IsGitLabRemote(project):
+                    gitlab_mode = True
+                    opt.gitlab = True
+                    to_get.append((project, chg_id, 0))
+                else:
+                    to_get.append((project, chg_id, ps_id))
             else:
                 projects = self.GetProjects(
                     [a], all_manifests=not opt.this_manifest_only
@@ -148,8 +188,12 @@ If no project is specified try to use current directory as a project.
             raise DownloadCommandError(aggregate_errors=[e])
 
     def _ExecuteHelper(self, opt, args):
+        gitlab_mode = getattr(opt, "gitlab", False)
         for project, change_id, ps_id in self._ParseChangeIds(opt, args):
-            dl = project.DownloadPatchSet(change_id, ps_id)
+            if gitlab_mode or ps_id == 0:
+                dl = project.DownloadMergeRequest(change_id)
+            else:
+                dl = project.DownloadPatchSet(change_id, ps_id)
 
             if not opt.revert and not dl.commits:
                 logger.error(
